@@ -1,4 +1,8 @@
+#include <winsock2.h>
 #include "discord_ipc.h"
+#include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <io.h>
@@ -9,17 +13,230 @@
 #include <thread>
 #include <vector>
 #include <windows.h>
+#include <winhttp.h>
 
 // --- CONFIGURATION ---
 const std::string CLIENT_ID = "896595145959551036";
 const std::string IMG_MENU = "sdvx_nabla";
-const uintptr_t PLAYER_NAME_OFFSET = 0x11fe8e1;
+const uintptr_t PLAYER_NAME_OFFSET_HINT = 0x11fe8e1; // legacy fallback offset
 const std::string DEFAULT_PLAYER_NAME = "GUEST";
+
+// RyuNET Rich Presence API
+const std::string CONFIG_FILE = "sdvxrpc.ini";
+const std::string DEFAULT_SERVER_URL = "https://x.ryu7w7.xyz";
+const std::string RP_ENDPOINT = "/api/rp/lookup";
 
 // Default URLs
 const std::string IMG_DEFAULT = "https://jackets.ryu7w7.xyz/sdvx/jk_dummy.png";
 const std::string IMG_PLAYING = "https://jackets.ryu7w7.xyz/sdvx/jk_dummy.png";
 const std::string JACKET_BASE_URL = "https://jackets.ryu7w7.xyz/sdvx";
+
+// --- FILE / CONFIG HELPERS ---
+static std::string game_dir() {
+  char path[MAX_PATH];
+  if (GetModuleFileNameA(NULL, path, MAX_PATH) == 0)
+    return "";
+  std::string p(path);
+  size_t slash = p.find_last_of("\\/");
+  return slash == std::string::npos ? "" : p.substr(0, slash + 1);
+}
+
+static std::string read_text_file(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f)
+    return "";
+  return std::string(std::istreambuf_iterator<char>(f),
+                     std::istreambuf_iterator<char>());
+}
+
+static void write_text_file(const std::string &path,
+                            const std::string &content) {
+  std::ofstream f(path, std::ios::binary);
+  if (f)
+    f << content;
+}
+
+static std::string trim_str(std::string s) {
+  size_t a = s.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos)
+    return "";
+  size_t b = s.find_last_not_of(" \t\r\n");
+  return s.substr(a, b - a + 1);
+}
+
+static std::string ini_value(const std::string &content,
+                             const std::string &key) {
+  std::string needle = key + "=";
+  size_t pos = 0;
+  while ((pos = content.find(needle, pos)) != std::string::npos) {
+    if (pos == 0 || content[pos - 1] == '\n' || content[pos - 1] == '\r') {
+      size_t end = content.find_first_of("\r\n", pos);
+      if (end == std::string::npos)
+        end = content.size();
+      return trim_str(content.substr(pos + needle.size(),
+                                     end - pos - needle.size()));
+    }
+    pos += needle.size();
+  }
+  return "";
+}
+
+struct RPCConfig {
+  std::string server_url = DEFAULT_SERVER_URL;
+  std::string card_id = "";
+  std::string player_name = ""; // optional nick used to locate the name buffer
+  uintptr_t name_offset = 0;    // cached module-relative offset
+};
+
+static RPCConfig g_config;
+static unsigned short g_udp_port = 46650; // sdvxrpc-bridge companion
+
+// Extract <server>...</server> from an ea3-config.xml style document.
+static std::string xml_server(const std::string &content) {
+  size_t tag = content.find("<server");
+  while (tag != std::string::npos) {
+    size_t gt = content.find('>', tag);
+    if (gt != std::string::npos) {
+      size_t end = content.find("</server>", gt);
+      if (end != std::string::npos) {
+        std::string v = trim_str(content.substr(gt + 1, end - gt - 1));
+        if (!v.empty())
+          return v;
+      }
+      size_t url_attr = content.find("url=\"", tag);
+      if (url_attr != std::string::npos && url_attr < gt) {
+        size_t uend = content.find('"', url_attr + 5);
+        if (uend != std::string::npos) {
+          std::string v = content.substr(url_attr + 5, uend - url_attr - 5);
+          if (!v.empty())
+            return v;
+        }
+      }
+    }
+    tag = content.find("<server", tag + 7);
+  }
+  return "";
+}
+
+// Look for an eamuse server URL in a spice2x.cfg style document.
+static std::string cfg_server(const std::string &content) {
+  static const char *keys[] = {"eamuseserverurl", "eamuseurl", "eamuseserver",
+                               "serverurl", "server"};
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t eol = content.find_first_of("\r\n", pos);
+    if (eol == std::string::npos)
+      eol = content.size();
+    std::string line = content.substr(pos, eol - pos);
+    pos = (eol < content.size()) ? eol + 1 : eol;
+    size_t eq = line.find('=');
+    if (eq == std::string::npos)
+      continue;
+    std::string key = trim_str(line.substr(0, eq));
+    for (const char *k : keys) {
+      if (key.size() == strlen(k) &&
+          strnicmp(key.c_str(), k, key.size()) == 0) {
+        std::string v = trim_str(line.substr(eq + 1));
+        if (!v.empty())
+          return v;
+      }
+    }
+  }
+  return "";
+}
+
+// Fully automatic server detection: game config first, then our default.
+static std::string detect_server_url() {
+  std::string url;
+  url = xml_server(read_text_file(game_dir() + "data/ea3-config.xml"));
+  if (url.empty())
+    url = xml_server(read_text_file(game_dir() + "ea3-config.xml"));
+  if (url.empty()) {
+    std::string cfg = read_text_file(game_dir() + "spice2x.cfg");
+    if (cfg.empty())
+      cfg = read_text_file(game_dir() + "config/spice2x.cfg");
+    url = cfg_server(cfg);
+  }
+  if (url.empty())
+    return DEFAULT_SERVER_URL;
+  if (url.find("://") == std::string::npos)
+    url = "http://" + url;
+  size_t scheme_end = url.find("://") + 3;
+  size_t slash = url.find('/', scheme_end);
+  if (slash != std::string::npos)
+    url = url.substr(0, slash);
+  return url;
+}
+
+// Fully automatic card detection: card0.txt, then -card0 command line arg.
+static std::string detect_card_id() {
+  std::string card = trim_str(read_text_file(game_dir() + "card0.txt"));
+  if (!card.empty())
+    return card;
+  std::string cmdline = GetCommandLineA();
+  std::string lower = cmdline;
+  for (size_t i = 0; i < lower.size(); i++)
+    lower[i] = (char)tolower((unsigned char)lower[i]);
+  size_t p = lower.find("-card0");
+  while (p != std::string::npos) {
+    size_t arg_start = p + 6;
+    while (arg_start < cmdline.size() &&
+           (cmdline[arg_start] == ' ' || cmdline[arg_start] == '='))
+      arg_start++;
+    size_t arg_end = arg_start;
+    while (arg_end < cmdline.size() &&
+           cmdline[arg_end] != ' ' && cmdline[arg_end] != '\t')
+      arg_end++;
+    std::string v = trim_str(cmdline.substr(arg_start, arg_end - arg_start));
+    if (!v.empty())
+      return v;
+    p = lower.find("-card0", p + 6);
+  }
+  return "";
+}
+
+static void load_config() {
+  std::string content = read_text_file(game_dir() + CONFIG_FILE);
+  if (!content.empty()) {
+    std::string v = ini_value(content, "server_url");
+    g_config.server_url = v.empty() ? detect_server_url() : v;
+    v = ini_value(content, "card_id");
+    g_config.card_id = v.empty() ? detect_card_id() : v;
+    g_config.player_name = ini_value(content, "player_name");
+    v = ini_value(content, "name_offset");
+    if (!v.empty()) {
+      try {
+        g_config.name_offset = (uintptr_t)std::stoull(v, nullptr, 0);
+      } catch (...) {
+        g_config.name_offset = 0;
+      }
+    }
+    v = ini_value(content, "udp_port");
+    if (!v.empty()) {
+      try {
+        g_udp_port = (unsigned short)std::stoi(v);
+      } catch (...) {
+      }
+    }
+  } else {
+    g_config.server_url = detect_server_url();
+    g_config.card_id = detect_card_id();
+  }
+  if (!g_config.server_url.empty() && g_config.server_url.back() == '/')
+    g_config.server_url.pop_back();
+}
+
+static void save_config() {
+  std::string out;
+  out += "server_url=" + g_config.server_url + "\n";
+  out += "card_id=" + g_config.card_id + "\n";
+  out += "player_name=" + g_config.player_name + "\n";
+  char buf[32];
+  snprintf(buf, sizeof(buf), "name_offset=0x%llx\n",
+           (unsigned long long)g_config.name_offset);
+  out += buf;
+  write_text_file(game_dir() + CONFIG_FILE, out);
+}
 
 struct TargetRPC {
   std::string state;
@@ -71,6 +288,216 @@ std::string sjis_to_utf8(const std::string &sjis) {
   return std::string(&ubuf[0]);
 }
 
+std::string utf8_to_sjis(const std::string &utf8) {
+  if (utf8.empty())
+    return "";
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, NULL, 0);
+  if (wlen == 0)
+    return utf8;
+  std::vector<wchar_t> wbuf(wlen);
+  MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &wbuf[0], wlen);
+
+  int slen = WideCharToMultiByte(932, 0, &wbuf[0], -1, NULL, 0, NULL, NULL);
+  if (slen == 0)
+    return utf8;
+  std::vector<char> sbuf(slen);
+  WideCharToMultiByte(932, 0, &wbuf[0], -1, &sbuf[0], slen, NULL, NULL);
+
+  return std::string(&sbuf[0]);
+}
+
+// --- MEMORY NAME SCAN (self-scan of soundvoltex.dll) ---
+static uintptr_t module_image_size(HMODULE hMod) {
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)hMod;
+  if (dos == NULL || dos->e_magic != IMAGE_DOS_SIGNATURE)
+    return 0;
+  PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE *)hMod + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE)
+    return 0;
+  return nt->OptionalHeader.SizeOfImage;
+}
+
+// Searches writable sections for a null-terminated SJIS string.
+// Returns module-relative offset, or 0 if not found.
+static uintptr_t scan_module_for_name(const std::string &sjis) {
+  HMODULE hMod = GetModuleHandleW(L"soundvoltex.dll");
+  if (hMod == NULL || sjis.empty())
+    return 0;
+  uintptr_t base = (uintptr_t)hMod;
+  uintptr_t image_size = module_image_size(hMod);
+  if (image_size == 0)
+    return 0;
+
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+  PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
+  PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+  size_t nlen = sjis.size();
+
+  for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+      continue;
+    uintptr_t start = base + sec[i].VirtualAddress;
+    size_t sec_size = sec[i].Misc.VirtualSize;
+    if (start + sec_size > base + image_size)
+      sec_size = image_size - (start - base);
+    for (size_t off = 0; off + nlen < sec_size; off++) {
+      if (memcmp((void *)(start + off), sjis.c_str(), nlen) == 0 &&
+          *(char *)(start + off + nlen) == '\0')
+        return sec[i].VirtualAddress + (uintptr_t)off;
+    }
+  }
+  return 0;
+}
+
+// --- RyuNET HTTP LOOKUP ---
+static bool http_get(const std::string &url, std::string &out,
+                     DWORD timeout_ms = 8000) {
+  out.clear();
+  std::wstring wurl(url.begin(), url.end());
+  URL_COMPONENTS uc;
+  ZeroMemory(&uc, sizeof(uc));
+  uc.dwStructSize = sizeof(uc);
+  wchar_t scheme[16] = {0}, host[256] = {0}, path[2048] = {0};
+  uc.lpszScheme = scheme;
+  uc.dwSchemeLength = 16;
+  uc.lpszHostName = host;
+  uc.dwHostNameLength = 256;
+  uc.lpszUrlPath = path;
+  uc.dwUrlPathLength = 2048;
+  if (!WinHttpCrackUrl(wurl.c_str(), (DWORD)wurl.size(), 0, &uc))
+    return false;
+
+  HINTERNET hSession = WinHttpOpen(L"sdvxrpc/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession)
+    return false;
+
+  bool ok = false;
+  HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+  if (hConnect) {
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", path, NULL,
+                                        WINHTTP_NO_REFERER,
+                                        WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (hReq) {
+      WinHttpSetTimeouts(hReq, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+      std::wstring headers =
+          L"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+          L"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 "
+          L"Safari/537.36\r\n"
+          L"Accept: application/json";
+      if (WinHttpSendRequest(hReq, headers.c_str(), (DWORD)headers.length(),
+                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+          WinHttpReceiveResponse(hReq, NULL)) {
+        DWORD status = 0, slen = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE |
+                                      WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen,
+                            WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+          char buf[4096];
+          DWORD read = 0;
+          while (WinHttpReadData(hReq, buf, sizeof(buf), &read) && read > 0) {
+            out.append(buf, read);
+            read = 0;
+          }
+          ok = true;
+        }
+      }
+      WinHttpCloseHandle(hReq);
+    }
+    WinHttpCloseHandle(hConnect);
+  }
+  WinHttpCloseHandle(hSession);
+  return ok;
+}
+
+static std::string json_string(const std::string &json, const std::string &key) {
+  std::string needle = "\"" + key + "\"";
+  size_t p = json.find(needle);
+  if (p == std::string::npos)
+    return "";
+  size_t c = json.find(':', p + needle.size());
+  if (c == std::string::npos)
+    return "";
+  size_t a = json.find('"', c + 1);
+  if (a == std::string::npos)
+    return "";
+  size_t b = json.find('"', a + 1);
+  if (b == std::string::npos)
+    return "";
+  return json.substr(a + 1, b - a - 1);
+}
+
+static long long json_int(const std::string &json, const std::string &key) {
+  std::string needle = "\"" + key + "\"";
+  size_t p = json.find(needle);
+  if (p == std::string::npos)
+    return -1;
+  size_t c = json.find(':', p + needle.size());
+  if (c == std::string::npos)
+    return -1;
+  try {
+    return std::stoll(json.substr(c + 1));
+  } catch (...) {
+    return -1;
+  }
+}
+
+// --- UDP BRIDGE ---
+// Broadcasts the presence to 127.0.0.1:46650, where the sdvxrpc-bridge
+// companion (Linux: native Discord via Unix socket, also works on Windows)
+// forwards it to Discord.
+static SOCKET bridge_socket = INVALID_SOCKET;
+static sockaddr_in bridge_addr;
+
+static bool bridge_init() {
+  if (bridge_socket != INVALID_SOCKET)
+    return true;
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    return false;
+  bridge_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (bridge_socket == INVALID_SOCKET)
+    return false;
+  bridge_addr.sin_family = AF_INET;
+  bridge_addr.sin_port = htons(g_udp_port);
+  bridge_addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+  return true;
+}
+
+static std::string json_escape(const std::string &s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); i++) {
+    char c = s[i];
+    if (c == '\\' || c == '"')
+      out += '\\';
+    if (c == '\n') {
+      out += "\\n";
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+static void bridge_send(const TargetRPC &t) {
+  if (!bridge_init())
+    return;
+  char buf[2048];
+  int n = snprintf(
+      buf, sizeof(buf),
+      "{\"client_id\":\"%s\",\"state\":\"%s\",\"details\":\"%s\","
+      "\"large_image\":\"%s\",\"large_text\":\"%s\","
+      "\"small_image\":\"%s\",\"small_text\":\"%s\",\"start\":%lld}",
+      CLIENT_ID.c_str(), json_escape(t.state).c_str(),
+      json_escape(t.details).c_str(), json_escape(t.large_image).c_str(),
+      json_escape(t.large_text).c_str(), json_escape(t.small_image).c_str(),
+      json_escape(t.small_text).c_str(), (long long)t.start_time);
+  sendto(bridge_socket, buf, n, 0, (sockaddr *)&bridge_addr,
+         sizeof(bridge_addr));
+}
+
 std::string get_image_key(const std::string &state) {
   if (state == "Menu" || state == "Selecting")
     return IMG_MENU;
@@ -91,6 +518,12 @@ std::mutex name_mutex;
 std::map<int, SongData> song_map;
 std::mutex song_map_mutex;
 
+// RyuNET API state
+std::string api_player_name = "";
+std::string api_volforce_text = "";
+std::mutex api_mutex;
+static uintptr_t discovered_name_offset = 0;
+
 // Core State
 std::string current_song = "...";
 std::string current_song_id = "";
@@ -110,9 +543,32 @@ static void update_dynamic_player_name() {
       return;
   }
 
-  // The offset 0x11FE8E1 is relative to soundvoltex.dll base
+  // Try to locate the live name buffer (writable section) when we know a
+  // target nick: the configured one first, otherwise the server's.
+  if (discovered_name_offset == 0) {
+    std::string target;
+    {
+      std::lock_guard<std::mutex> lock(api_mutex);
+      target = g_config.player_name.empty() ? api_player_name
+                                            : g_config.player_name;
+    }
+    if (!target.empty()) {
+      uintptr_t found = scan_module_for_name(utf8_to_sjis(target));
+      if (found != 0) {
+        discovered_name_offset = found;
+        g_config.name_offset = found;
+        save_config();
+      }
+    }
+  }
+
+  uintptr_t offset = discovered_name_offset != 0
+                         ? discovered_name_offset
+                         : PLAYER_NAME_OFFSET_HINT;
+
+  // The offset is relative to soundvoltex.dll base
   const char *rawName =
-      reinterpret_cast<const char *>(game_module_base + 0x11FE8E1);
+      reinterpret_cast<const char *>(game_module_base + offset);
   if (rawName == nullptr)
     return;
 
@@ -144,6 +600,42 @@ static void update_dynamic_player_name() {
     std::lock_guard<std::mutex> lock(name_mutex);
     dynamic_player_name = converted;
   }
+}
+
+// Fetch name + VolForce from the RyuNET Rich Presence endpoint.
+void update_presence();
+static void poll_ryunet() {
+  if (g_config.card_id.empty())
+    return;
+  std::string url = g_config.server_url + RP_ENDPOINT + "?cid=" +
+                    g_config.card_id;
+  std::string body;
+  if (!http_get(url, body))
+    return;
+
+  std::string new_name = json_string(body, "name");
+  long long vf = json_int(body, "volforce");
+  std::string new_vf;
+  if (vf >= 0) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.3f", (double)vf / 1000.0);
+    new_vf = buf;
+  }
+
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(api_mutex);
+    if (!new_name.empty() && new_name != api_player_name) {
+      api_player_name = new_name;
+      changed = true;
+    }
+    if (!new_vf.empty() && new_vf != api_volforce_text) {
+      api_volforce_text = new_vf;
+      changed = true;
+    }
+  }
+  if (changed)
+    update_presence();
 }
 
 void rpc_updater_thread() {
@@ -184,15 +676,32 @@ void rpc_updater_thread() {
                           target.large_text, target.small_image,
                           target.small_text, target.start_time);
           last_sent_rpc = target;
+          bridge_send(target);
         }
       }
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     static int name_check_counter = 0;
+    static int api_poll_counter = 0;
+    static int bridge_heartbeat = 0;
+    if (++api_poll_counter >= 600) { // Every 60 seconds
+      poll_ryunet();
+      api_poll_counter = 0;
+    }
     if (++name_check_counter >= 50) { // Every 5 seconds
       update_dynamic_player_name();
       name_check_counter = 0;
+    }
+    if (++bridge_heartbeat >= 300) { // Every 30 seconds (re-sync bridge)
+      bridge_heartbeat = 0;
+      TargetRPC last;
+      {
+        std::lock_guard<std::mutex> lock(rpc_mutex);
+        last = last_sent_rpc;
+      }
+      if (!last.state.empty() || !last.details.empty())
+        bridge_send(last);
     }
   }
 }
@@ -215,14 +724,26 @@ void update_presence() {
   }
 
   std::string display_name;
+  std::string vf_text;
   {
     std::lock_guard<std::mutex> lock(name_mutex);
     display_name =
         dynamic_player_name.empty() ? DEFAULT_PLAYER_NAME : dynamic_player_name;
   }
+  {
+    std::lock_guard<std::mutex> lock(api_mutex);
+    if (display_name == DEFAULT_PLAYER_NAME && !api_player_name.empty())
+      display_name = api_player_name;
+    vf_text = api_volforce_text;
+  }
+
+  // Name and VolForce together in the tooltip.
+  std::string name_with_vf = display_name;
+  if (!vf_text.empty())
+    name_with_vf += " \xC2\xB7 VF " + vf_text;
 
   next.small_image = IMG_MENU;
-  next.small_text = get_safe_string(display_name);
+  next.small_text = get_safe_string(name_with_vf);
 
   if (current_state == "Playing") {
     next.details = play_mode.empty() ? "Playing" : play_mode;
@@ -249,7 +770,7 @@ void update_presence() {
     next.state = "Selecting: " + current_song;
     if (current_song == "Browsing..." || current_song == "...")
       next.state = "Choosing Song...";
-    next.large_text = display_name;
+    next.large_text = name_with_vf;
 
     if (play_mode == "Megamix Battle") {
       next.details = "Megamix Battle";
@@ -276,14 +797,14 @@ void update_presence() {
     next.state = "Session Results";
     next.details = get_safe_string(play_mode.empty() ? "SDVX" : play_mode);
     next.large_image = IMG_MENU;
-    next.large_text = display_name;
+    next.large_text = name_with_vf;
     next.small_image = "";
     next.small_text = "";
   } else /* Menu */ {
     next.state = get_safe_string(sub_menu.empty() ? "In Menu" : sub_menu);
     next.details = get_safe_string(play_mode.empty() ? "SDVX" : play_mode);
     next.large_image = IMG_MENU;
-    next.large_text = display_name;
+    next.large_text = name_with_vf;
     next.small_image = "";
     next.small_text = "";
   }
@@ -347,41 +868,87 @@ void parse_xml_file(const std::string &xml_path) {
   }
 }
 
-void load_song_map_thread() {
-  bool has_data = false;
-  {
-    std::lock_guard<std::mutex> lock(song_map_mutex);
-    has_data = !song_map.empty();
+// All possible music db locations (relative to the game directory).
+static std::vector<std::string> candidate_db_paths() {
+  std::vector<std::string> rel = {
+      "data/others/music_db.xml",
+      "../data/others/music_db.xml",
+      "others/music_db.xml",
+      "music_db.xml",
+      "data_mods/omnimix/others/music_db.merged.xml",
+      "data_mods/ryunet_custom/others/music_db.merged.xml",
+      "../data_mods/omnimix/others/music_db.merged.xml",
+      "../data_mods/ryunet_custom/others/music_db.merged.xml",
+      "omnimix/others/music_db.merged.xml",
+      "music_db.merged.xml"};
+
+  // Any mod folder: data_mods/<mod>/others/music_db.merged.xml
+  WIN32_FIND_DATAA fd;
+  HANDLE hFind = FindFirstFileA("data_mods/*", &fd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        rel.push_back(std::string("data_mods/") + fd.cFileName +
+                      "/others/music_db.merged.xml");
+      }
+    } while (FindNextFileA(hFind, &fd));
+    FindClose(hFind);
   }
 
-  if (!has_data) {
-    std::vector<std::string> possible_paths = {
-        "data/others/music_db.xml", "../data/others/music_db.xml",
-        "others/music_db.xml", "music_db.xml"};
+  std::vector<std::string> out;
+  std::string gd = game_dir();
+  if (!gd.empty())
+    for (const auto &p : rel)
+      out.push_back(gd + p);
+  for (const auto &p : rel)
+    out.push_back(p);
+  return out;
+}
 
-    std::vector<std::string> merged_paths = {
-        "data_mods/omnimix/others/music_db.merged.xml",
-        "../data_mods/omnimix/others/music_db.merged.xml",
-        "omnimix/others/music_db.merged.xml", "music_db.merged.xml"};
+void load_song_map_thread() {
+  for (int attempt = 0; attempt < 60; attempt++) { // retry up to ~5 min
+    {
+      std::lock_guard<std::mutex> lock(song_map_mutex);
+      if (!song_map.empty())
+        return;
+    }
 
-    for (const auto &p : possible_paths) {
+    bool any_parsed = false;
+    for (const auto &p : candidate_db_paths()) {
       if (std::ifstream(p).good()) {
         parse_xml_file(p);
-        break;
+        any_parsed = true;
       }
     }
 
-    for (const auto &p : merged_paths) {
-      if (std::ifstream(p).good()) {
-        parse_xml_file(p);
-        break;
-      }
+    {
+      std::lock_guard<std::mutex> lock(song_map_mutex);
+      if (!song_map.empty())
+        return;
     }
+    if (!any_parsed)
+      std::this_thread::sleep_for(std::chrono::seconds(5));
+    else
+      return;
   }
 }
 
 static void parse_line(const std::string &line) {
   static const std::regex rx_song("music/(\\d+)_");
+  static const std::regex rx_card("([0-9A-Fa-f]{16})");
+
+  // 0. Auto-detect card id from the game log (last resort, e.g. no card0.txt)
+  if (g_config.card_id.empty() &&
+      (line.find("card") != std::string::npos ||
+       line.find("Card") != std::string::npos ||
+       line.find("CARD") != std::string::npos)) {
+    std::smatch m_card;
+    if (std::regex_search(line, m_card, rx_card)) {
+      g_config.card_id = m_card[1];
+      poll_ryunet();
+    }
+  }
+
   // 1. Detect Play Mode
   if (line.find("ea3_report_posev") != std::string::npos &&
       line.find("/coin/kfc_game_s_") != std::string::npos) {
@@ -558,11 +1125,14 @@ void log_reader_thread() {
   char buffer[4096];
   DWORD bytesRead;
 
+  load_config();
   // Connect to Discord
   rpc.Connect();
 
   std::thread(load_song_map_thread).detach();
   std::thread(rpc_updater_thread).detach();
+
+  poll_ryunet();
 
   start_time = get_time_sec();
   session_start_time = start_time;
@@ -628,6 +1198,7 @@ void setup_stdout_hook() {
   std::thread(log_reader_thread).detach();
 }
 
+#ifndef TEST_MODE
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call,
                       LPVOID lpReserved) {
   switch (ul_reason_for_call) {
@@ -642,3 +1213,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call,
   }
   return TRUE;
 }
+#endif
