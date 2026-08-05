@@ -1001,9 +1001,12 @@ static void parse_line(const std::string &line) {
       std::string sid_str = match_song[1];
       size_t png_pos = line.find(".png");
 
-      // Resolution of Active Song (Only sync ID on definitive background loads
-      // or explicit playtime states)
+      // Select-screen backgrounds (_b.png) load asynchronously and can arrive
+      // late (after play already started) or belong to the next queued track.
+      // Never let them change the song while gameplay is running.
       bool is_bg_load = line.find("_b.png") != std::string::npos;
+      if (is_bg_load && current_state == "Playing")
+        return;
       if (is_bg_load || current_state == "Playing" ||
           active_event == "Hexa Diver") {
         current_song_id = sid_str;
