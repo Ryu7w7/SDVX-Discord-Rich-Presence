@@ -1,20 +1,28 @@
 # SDVX Rich Presence
 
-This DLL monitors the game's state and updates your Discord status in real-time to show what song you are playing, the current game mode, and menu navigation. It also shows your player name and VolForce, and supports custom charts (`music_db.merged.xml`).
+This DLL monitors the game's state and updates your Discord status in real-time to show what song and difficulty you are playing, the current game mode, and menu navigation. It also shows your player name and VolForce on **any network**, and supports custom charts (`music_db.merged.xml`).
 
-**Zero configuration:** drop the DLL in your game folder, add it in spicecfg (Inject DLL Hooks), and it works. Card ID, server URL, name and VolForce are detected automatically.
+**Zero configuration:** drop the DLL in your game folder, add it in spicecfg (Inject DLL Hooks), and it works.
 
 ## Features
 
-- **Real-Time Status**: Displays whether you are in the Menu, Selecting a song, Playing, or viewing Results.
+- **Real-Time Status**: Title screen, attract demo play, login, mode select, My Room, matchmaking, song select, playing, results and session results are all shown separately.
+- **Difficulty + level**: e.g. `Playing: The Lightning Arrow [EXH 16]`, `[GRV 19.3]`, `[MXM 18.4]`. The chart is detected the moment the game loads it, so it is always the song really being played (also in VARIANT GATE).
 - **Detailed Game Modes**: Shows specific modes like Premium Time, Blaster Start, Megamix Battle, Arena Battle, and Hexa Diver.
-- **VolForce + Player Name**: Shown together in the activity tooltip (e.g. `Ryu7w7 · VF 17.783`), fetched from the RyuNET Rich Presence endpoint (`/api/rp/lookup?cid=<card_id>`).
+- **VolForce + Player Name on any network**: Shown together in the activity tooltip (e.g. `RYU7W7 · VF 17.783`). Read from the game's own network traffic, so it works with any e-amusement compatible server, updates after every song, and matches what the game shows (per-chart VolForce is recomputed with the game's formula, like the game does).
 - **Custom charts**: Parses `music_db.merged.xml` from any `data_mods/<mod>/others/` folder (e.g. `ryunet_custom`, `omnimix`) so custom song titles show instead of IDs.
-- **Fully automatic detection**:
-  - Card ID: `card0.txt` → `-card0` command line argument → game log (16-hex pattern).
-  - Server URL: `data/ea3-config.xml` → `spice2x.cfg` → default `https://x.ryu7w7.xyz`.
-  - Player name buffer in memory is auto-located by scanning `soundvoltex.dll` (offset cached in `sdvxrpc.ini`, legacy `0x11FE8E1` used as fallback).
+- **Survives game updates**: no game offsets. The DLL hooks a few `avs2-core.dll` (AVS 2.17) imports of `soundvoltex.dll` by ordinal, an engine library that has not changed since 2018. If the hooks can't be installed it falls back to the RyuNET Rich Presence endpoint and the in-memory name scan.
 - **Linux support**: works when running the game under Wine/Proton with a native Discord client, via the `sdvxrpc-bridge.py` companion (see below).
+
+### How it works
+
+| Data | Source |
+| --- | --- |
+| Player name | `property_node_refer("name")` on the `sv7_load` response (`/response/game`) |
+| Per-chart VolForce | `music/info/param` arrays of `sv7_load_m`, recomputed as `min(server VF, game formula)` |
+| VolForce after a song | `property_node_create("volforce")` in the `sv7_save_m` request |
+| Song + difficulty | `avs_fs_open` of the chart file (`<id>_<name>_<slot><letter>.vox`) |
+| Screens | `I:Attach: in <SCENE>` lines of the game log |
 
 ## Requisites
 
@@ -47,7 +55,7 @@ The game runs under Wine, but the Windows Discord IPC (named pipes) does not rea
    ```bash
    python3 sdvxrpc-bridge.py --debug    # --debug optional
    ```
-   It auto-detects the Discord IPC socket in `$XDG_RUNTIME_DIR` (supports normal, flatpak, snap and Vesktop installs). Leave it running in the background while you play. Works on Windows too if you prefer.
+   It auto-detects the Discord IPC socket (`discord-ipc-0` to `9`) in `$XDG_RUNTIME_DIR`, `/run/user/<uid>` and the temp dirs, including Flatpak (Discord / Vesktop), Snap and other sandboxed installs. Leave it running in the background while you play. Works on Windows too if you prefer.
 
 3. Optional: the bridge can run as a service / autostart entry, or with a different port:
    ```bash
@@ -56,7 +64,7 @@ The game runs under Wine, but the Windows Discord IPC (named pipes) does not rea
 
 ## Optional configuration
 
-Everything is automatic, but `sdvxrpc.ini` (same folder as the game) lets you override detection if needed:
+Everything is automatic, but `sdvxrpc.ini` (same folder as the game) lets you override detection if needed. `server_url`, `card_id`, `player_name` and `name_offset` are only used by the fallback (RyuNET endpoint + memory scan), when the game hooks can't be installed:
 
 ```ini
 server_url=https://x.ryu7w7.xyz

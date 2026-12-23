@@ -30,18 +30,34 @@ DEFAULT_PORT = 46650
 
 
 def discord_socket_paths():
-    paths = []
     if sys.platform == "win32":
-        return [r"\\.\pipe\discord-ipc-0"]
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    if runtime:
-        paths.append(os.path.join(runtime, "discord-ipc-0"))
-        # Flatpak, snap, Vesktop, etc. place the socket one level deeper.
-        for p in sorted(glob.glob(os.path.join(runtime, "*", "discord-ipc-0"))):
-            if p not in paths:
-                paths.append(p)
-    paths.append(os.path.join(os.path.expanduser("~"), ".config", "discord-ipc-0"))
-    return paths
+        return [r"\\.\pipe\discord-ipc-%d" % i for i in range(10)]
+    bases = []
+    for env in ("XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"):
+        v = os.environ.get(env)
+        if v and v not in bases:
+            bases.append(v)
+    uid_dir = "/run/user/%d" % os.getuid()
+    for b in (uid_dir, "/tmp"):
+        if b not in bases:
+            bases.append(b)
+    # Native, Flatpak (Discord / Vesktop), Snap and other sandboxed installs.
+    subdirs = ["", "app/com.discordapp.Discord", "app/com.discordapp.DiscordCanary",
+               "app/dev.vencord.Vesktop", ".flatpak/dev.vencord.Vesktop/xdg-run",
+               "snap.discord", "snap.discord-canary"]
+    paths = []
+    for i in range(10):
+        name = "discord-ipc-%d" % i
+        for b in bases:
+            for sub in subdirs:
+                p = os.path.join(b, sub, name)
+                if p not in paths:
+                    paths.append(p)
+            for p in sorted(glob.glob(os.path.join(b, "*", name)) +
+                            glob.glob(os.path.join(b, "*", "*", name))):
+                if p not in paths:
+                    paths.append(p)
+    return [p for p in paths if os.path.exists(p)]
 
 
 class DiscordIPC:
@@ -84,8 +100,8 @@ class DiscordIPC:
                     is_socket = False
                 else:
                     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(3.0)
                     s.connect(path)
-                    s.setblocking(False)
                     tx = s
                     is_socket = True
             except OSError:
@@ -94,8 +110,12 @@ class DiscordIPC:
             self.is_socket = is_socket
             try:
                 self.send_frame(0, {"v": 1, "client_id": self.client_id})
-            except OSError:
-                self.log("handshake failed: " + path)
+                if is_socket:
+                    op, reply = self.read_frame()
+                    if op != 1:  # 1 = FRAME (READY); 2 = CLOSE with a reason
+                        raise OSError("Discord refused the handshake: %s" % reply)
+            except (OSError, ValueError) as e:
+                self.log("handshake failed on %s: %s" % (path, e))
                 self.disconnect()
                 continue
             self.log("connected to Discord IPC: " + path)
@@ -104,9 +124,26 @@ class DiscordIPC:
 
     def send_frame(self, opcode, obj):
         payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-        self.tx.write(struct.pack("<ii", opcode, len(payload)))
-        self.tx.write(payload)
+        frame = struct.pack("<ii", opcode, len(payload)) + payload
+        if self.is_socket:
+            self.tx.sendall(frame)  # sockets have no .write()
+        else:
+            self.tx.write(frame)
         return True
+
+    def recv_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.tx.recv(n - len(data))
+            if not chunk:
+                raise OSError("connection closed")
+            data += chunk
+        return data
+
+    def read_frame(self):
+        op, length = struct.unpack("<ii", self.recv_exact(8))
+        body = self.recv_exact(length) if length > 0 else b""
+        return op, body.decode("utf-8", "replace")
 
     def handle_reads(self):
         if not self.is_socket:
@@ -119,14 +156,21 @@ class DiscordIPC:
         if not r:
             return
         try:
-            data = self.tx.recv(4096)
-        except (BlockingIOError, InterruptedError):
-            return
-        except OSError:
-            data = b""
-        if not data:
+            op, body = self.read_frame()
+        except (OSError, struct.error):
             self.log("Discord closed the IPC connection")
             self.disconnect()
+            return
+        if op == 2:
+            self.log("Discord closed the IPC connection: " + body)
+            self.disconnect()
+        elif op == 3:  # PING -> PONG
+            try:
+                self.tx.sendall(struct.pack("<ii", 4, len(body)) + body.encode("utf-8"))
+            except OSError:
+                self.disconnect()
+        elif '"evt":"ERROR"' in body.replace(" ", ""):
+            self.log("Discord error: " + body)
 
     def push(self, pkt):
         activity = {}

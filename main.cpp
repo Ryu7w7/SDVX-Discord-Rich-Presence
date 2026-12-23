@@ -1,6 +1,8 @@
 #include <winsock2.h>
 #include "discord_ipc.h"
+#include <algorithm>
 #include <cctype>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -270,6 +272,20 @@ std::string get_safe_string(const std::string &text) {
   return text;
 }
 
+// Cuts a UTF-8 string to at most max_chars code points (adds "...").
+static std::string clip_text(const std::string &s, size_t max_chars = 128) {
+  size_t chars = 0, i = 0, cut = std::string::npos;
+  while (i < s.size()) {
+    if (chars == max_chars - 3 && cut == std::string::npos)
+      cut = i;
+    unsigned char c = (unsigned char)s[i];
+    i += (c < 0x80) ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    if (++chars > max_chars)
+      return s.substr(0, cut) + "...";
+  }
+  return s;
+}
+
 std::string sjis_to_utf8(const std::string &sjis) {
   if (sjis.empty())
     return "";
@@ -509,9 +525,18 @@ std::string get_image_key(const std::string &state) {
 long long get_time_sec() { return std::time(nullptr); }
 
 // --- STATE ---
+// Chart slots follow the game's chart files: <id>_<name>_<slot><letter>.vox
+// 1 NOV, 2 ADV, 3 EXH, 4 INF/GRV/HVN/VVD/XCD/NBL (by inf_ver), 5 MXM, 6 ULT.
+// music_type sent to the server is slot - 1.
 struct SongData {
   std::string title;
+  int difnum[7] = {}; // per slot, level * 10 (e.g. 175 = 17.5)
+  int inf_ver = 0;
 };
+
+// Every piece of presence state below is touched by the log reader thread,
+// the updater thread and (through the hooks) game threads: guard it.
+static std::recursive_mutex state_mx;
 
 std::string dynamic_player_name = "";
 std::mutex name_mutex;
@@ -536,7 +561,418 @@ long long start_time = 0;
 long long session_start_time = 0;
 static uintptr_t game_module_base = 0;
 
+// Last scene the game switched to, and whether a player is logged in
+// (card or guest). Demo plays happen only outside a session.
+static std::string current_scene = "";
+static bool in_session = false;
+
+// Chart being played, as reported by the hooks (0 / -1 when unknown)
+static int chart_lock_mid = -1;
+static int current_diff_slot = 0;
+static std::string current_diff_label = "";
+// Player data read from the game's own network traffic (any server)
+static std::string hook_player_name = "";
+static std::string hook_volforce_text = "";
+
+void update_presence();
+
+// --- GAME HOOKS (network independent) ---
+// soundvoltex.dll imports avs2-core.dll (AVS 2.17) functions by ordinal. We
+// swap a few entries of its import table to see, already decoded, what the
+// game reads from / sends to whatever e-amusement server it uses, and which
+// chart file it opens. No code patching and no game offsets, so game updates
+// don't break it (AVS 2.17.3 has been the same build since 2018).
+namespace hooks {
+typedef void *(*fs_open_t)(const char *, uint16_t, int);
+typedef void *(*node_create_t)(void *, void *, int, const char *, uint64_t,
+                               uint64_t, uint64_t, uint64_t);
+typedef int (*node_refer_t)(void *, void *, const char *, int, void *,
+                            uint32_t);
+typedef void *(*node_trav_t)(void *, int);
+typedef void (*node_name_t)(void *, char *, int);
+
+// AVS 2.17 x64 ordinals (bemanitools import_64_1700_avs.def)
+const WORD ORD_FS_OPEN = 79;
+const WORD ORD_NODE_CREATE = 163;
+const WORD ORD_NODE_TRAVERSAL = 167;
+const WORD ORD_NODE_NAME = 168;
+const WORD ORD_NODE_REFER = 176;
+const int PROP_TYPE_STR = 0x0b;
+const int TRAVERSE_PARENT = 0;
+
+static fs_open_t o_fs_open;
+static node_create_t o_node_create;
+static node_refer_t o_node_refer;
+static node_trav_t p_trav;
+static node_name_t p_name;
+static volatile bool active = false;
+
+static std::mutex mx;
+static std::string player_name; // raw, game charset
+// Per chart, key (mid << 3 | type). The game does not trust the VF a server
+// sends: it recomputes it from the best score/grade/clear and keeps the lower
+// of both (soundvoltex.dll, CMusicRecordGameData). We do the same.
+struct ChartRec {
+  uint32_t server_vf = 0;
+  uint32_t score = 0;
+  int clear = 0;
+  int grade = 0;
+  uint32_t played_vf = 0; // VF the game itself reported in sv7_save_m
+};
+static std::map<uint32_t, ChartRec> chart_vf;
+static bool name_dirty = false, vf_dirty = false, chart_dirty = false,
+            result_dirty = false;
+static int chart_mid = -1, chart_slot = 0;
+static std::string chart_folder;
+static uint32_t track_mid = 0, track_type = 0;
+static int track_fields = 0;
+
+static bool node_is(void *node, const char *name) {
+  if (node == nullptr)
+    return false;
+  char buf[32] = {0};
+  p_name(node, buf, sizeof(buf) - 1);
+  return strcmp(buf, name) == 0;
+}
+
+static void *parent_of(void *node) {
+  return node == nullptr ? nullptr : p_trav(node, TRAVERSE_PARENT);
+}
+
+// Chart file opened at song start: /data/music/<id>_<name>/<...>_<slot><x>.vox
+static void *h_fs_open(const char *path, uint16_t mode, int flags) {
+  if (path != nullptr) {
+    size_t n = strlen(path);
+    const char *m = strstr(path, "/music/");
+    if (n > 12 && m != nullptr && memcmp(path + n - 4, ".vox", 4) == 0 &&
+        path[n - 7] == '_' && isdigit((unsigned char)path[n - 6]) &&
+        isalpha((unsigned char)path[n - 5]) && isdigit((unsigned char)m[7])) {
+      int mid = atoi(m + 7);
+      int slot = path[n - 6] - '0';
+      const char *folder_end = strchr(m + 7, '/');
+      if (mid > 0 && slot >= 1 && slot <= 6 && folder_end != nullptr) {
+        std::lock_guard<std::mutex> lock(mx);
+        chart_mid = mid;
+        chart_slot = slot;
+        chart_folder.assign(m + 7, folder_end - (m + 7));
+        chart_dirty = true;
+      }
+    }
+  }
+  return o_fs_open(path, mode, flags);
+}
+
+// Responses: profile name (sv7_load) and per-chart VF (sv7_load_m)
+static int h_node_refer(void *prop, void *node, const char *path, int type,
+                        void *buf, uint32_t size) {
+  int r = o_node_refer(prop, node, path, type, buf, size);
+  if (path == nullptr || buf == nullptr)
+    return r;
+  if (type == PROP_TYPE_STR && strcmp(path, "name") == 0 &&
+      node_is(node, "game") && node_is(parent_of(node), "response")) {
+    std::string name((const char *)buf, strnlen((const char *)buf, size));
+    std::lock_guard<std::mutex> lock(mx);
+    player_name = name;
+    chart_vf.clear(); // a new profile load is followed by its scores
+    name_dirty = vf_dirty = true;
+  } else if (r >= 104 && strcmp(path, "param") == 0 && node_is(node, "info")) {
+    void *music = parent_of(node);
+    void *game = parent_of(music);
+    if (node_is(music, "music") && node_is(game, "game") &&
+        node_is(parent_of(game), "response")) {
+      // [0] mid [1] type [2] score [4] clear [5] grade [11] VF
+      // [12] score [14] clear [15] grade of the previous version
+      const uint32_t *v = (const uint32_t *)buf;
+      if (v[0] > 0 && v[1] <= 5) {
+        auto valid = [](uint32_t x, uint32_t max) {
+          return x <= max ? (int)x : -1;
+        };
+        ChartRec rec;
+        rec.server_vf = v[11];
+        rec.score = v[2] > v[12] ? v[2] : v[12];
+        rec.clear = std::max(valid(v[4], 6), valid(v[14], 6));
+        rec.grade = std::max(valid(v[5], 10), valid(v[15], 10));
+        std::lock_guard<std::mutex> lock(mx);
+        chart_vf[(v[0] << 3) | v[1]] = rec;
+        vf_dirty = true;
+      }
+    }
+  }
+  return r;
+}
+
+// Requests: each finished track in sv7_save_m (music_id, music_type, volforce)
+static void *h_node_create(void *prop, void *parent, int type, const char *key,
+                           uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  void *res = o_node_create(prop, parent, type, key, a, b, c, d);
+  if (key == nullptr || (key[0] != 'm' && key[0] != 'v'))
+    return res;
+  bool is_id = strcmp(key, "music_id") == 0;
+  bool is_type = !is_id && strcmp(key, "music_type") == 0;
+  bool is_vf = !is_id && !is_type && strcmp(key, "volforce") == 0;
+  if ((is_id || is_type || is_vf) && node_is(parent, "track")) {
+    std::lock_guard<std::mutex> lock(mx);
+    if (is_id) {
+      track_mid = (uint32_t)a;
+      track_fields = 1;
+    } else if (is_type) {
+      track_type = (uint32_t)a;
+      track_fields |= 2;
+    } else {
+      if (track_fields == 3 && track_type <= 5) {
+        ChartRec &rec = chart_vf[(track_mid << 3) | track_type];
+        if ((uint32_t)a > rec.played_vf) {
+          rec.played_vf = (uint32_t)a;
+          vf_dirty = true;
+        }
+        result_dirty = true;
+      }
+      track_fields = 0;
+    }
+  }
+  return res;
+}
+
+static bool patch_iat(HMODULE mod, const char *dll, WORD ord, void *hook,
+                      void **orig) {
+  BYTE *base = (BYTE *)mod;
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+  PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
+  IMAGE_DATA_DIRECTORY dir =
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (dir.VirtualAddress == 0)
+    return false;
+  for (PIMAGE_IMPORT_DESCRIPTOR imp =
+           (PIMAGE_IMPORT_DESCRIPTOR)(base + dir.VirtualAddress);
+       imp->Name != 0; imp++) {
+    if (_stricmp((const char *)(base + imp->Name), dll) != 0)
+      continue;
+    PIMAGE_THUNK_DATA oft = (PIMAGE_THUNK_DATA)(
+        base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk
+                                        : imp->FirstThunk));
+    PIMAGE_THUNK_DATA ft = (PIMAGE_THUNK_DATA)(base + imp->FirstThunk);
+    for (; oft->u1.AddressOfData != 0; oft++, ft++) {
+      if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal) &&
+          IMAGE_ORDINAL(oft->u1.Ordinal) == ord) {
+        DWORD old;
+        if (!VirtualProtect(&ft->u1.Function, sizeof(void *), PAGE_READWRITE,
+                            &old))
+          return false;
+        *orig = (void *)ft->u1.Function;
+        ft->u1.Function = (ULONG_PTR)hook;
+        VirtualProtect(&ft->u1.Function, sizeof(void *), old, &old);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Exports of AVS 2.17 are obfuscated as XCgsqzn<ordinal - 1 in hex>. Only
+// hook when the ordinals really are that layout.
+static bool avs_layout_ok(HMODULE avs) {
+  const WORD ords[] = {ORD_FS_OPEN, ORD_NODE_CREATE, ORD_NODE_TRAVERSAL,
+                       ORD_NODE_NAME, ORD_NODE_REFER};
+  for (WORD o : ords) {
+    char name[32];
+    snprintf(name, sizeof(name), "XCgsqzn%07x", (unsigned)(o - 1));
+    FARPROC by_ord = GetProcAddress(avs, MAKEINTRESOURCEA(o));
+    if (by_ord == NULL || by_ord != GetProcAddress(avs, name))
+      return false;
+  }
+  return true;
+}
+
+static void install() {
+  HMODULE game = NULL;
+  for (int i = 0; i < 1200 && game == NULL; i++) { // wait up to 2 min
+    game = GetModuleHandleA("soundvoltex.dll");
+    if (game == NULL)
+      Sleep(100);
+  }
+  HMODULE avs = GetModuleHandleA("avs2-core.dll");
+  if (game == NULL || avs == NULL || !avs_layout_ok(avs))
+    return;
+  p_trav = (node_trav_t)GetProcAddress(avs, MAKEINTRESOURCEA(ORD_NODE_TRAVERSAL));
+  p_name = (node_name_t)GetProcAddress(avs, MAKEINTRESOURCEA(ORD_NODE_NAME));
+  bool refer = patch_iat(game, "avs2-core.dll", ORD_NODE_REFER,
+                         (void *)h_node_refer, (void **)&o_node_refer);
+  bool create = patch_iat(game, "avs2-core.dll", ORD_NODE_CREATE,
+                          (void *)h_node_create, (void **)&o_node_create);
+  patch_iat(game, "avs2-core.dll", ORD_FS_OPEN, (void *)h_fs_open,
+            (void **)&o_fs_open);
+  active = refer && create;
+}
+
+static void reset_player() {
+  std::lock_guard<std::mutex> lock(mx);
+  player_name.clear();
+  chart_vf.clear();
+  track_fields = 0;
+}
+} // namespace hooks
+
+static std::string level_text(int difnum) {
+  if (difnum <= 0)
+    return "";
+  if (difnum % 10 != 0 || difnum >= 180)
+    return std::to_string(difnum / 10) + "." + std::to_string(difnum % 10);
+  return std::to_string(difnum / 10);
+}
+
+// "EXH 17", "GRV 18.5", "MXM 19.0"...
+static std::string diff_label(int mid, int slot) {
+  static const char *names[7] = {"", "NOV", "ADV", "EXH", "INF", "MXM", "ULT"};
+  static const char *inf_names[8] = {"INF", "INF", "INF", "GRV",
+                                     "HVN", "VVD", "XCD", "NBL"};
+  if (slot < 1 || slot > 6)
+    return "";
+  std::string label = names[slot];
+  int difnum = 0;
+  {
+    std::lock_guard<std::mutex> lock(song_map_mutex);
+    auto it = song_map.find(mid);
+    if (it != song_map.end()) {
+      difnum = it->second.difnum[slot];
+      if (slot == 4 && it->second.inf_ver >= 0 && it->second.inf_ver <= 7)
+        label = inf_names[it->second.inf_ver];
+    }
+  }
+  std::string lv = level_text(difnum);
+  return lv.empty() ? label : label + " " + lv;
+}
+
+static std::string song_title(int mid) {
+  std::lock_guard<std::mutex> lock(song_map_mutex);
+  auto it = song_map.find(mid);
+  return it != song_map.end() ? it->second.title : std::to_string(mid);
+}
+
+// Jacket for the chart: jk_<id>_<slot>.png, falling back to lower slots.
+static std::string chart_jacket(const std::string &folder, int mid, int slot) {
+  char file[64];
+  for (int s = slot; s >= 1; s--) {
+    snprintf(file, sizeof(file), "jk_%04d_%d.png", mid, s);
+    std::string rel = folder + "/" + file;
+    if (GetFileAttributesA((game_dir() + "data/music/" + rel).c_str()) !=
+        INVALID_FILE_ATTRIBUTES)
+      return rel;
+  }
+  snprintf(file, sizeof(file), "jk_%04d_1.png", mid);
+  return folder + "/" + file;
+}
+
+// Per-chart VF exactly as soundvoltex.dll computes it (FUN_1806170a0 in the
+// KFC-2026121600 build): level*10 * score * 2 / 1000 * grade% * clear% / 1e6.
+// Returns -1 when we don't know the chart's level.
+static long long game_force(int mid, int type, uint32_t score, int clear,
+                            int grade) {
+  static const uint32_t grade_coef[11] = {80, 80, 82, 85, 88, 91,
+                                          94, 97, 100, 102, 105};
+  static const uint32_t clear_coef[7] = {50, 50, 100, 102, 104, 106, 110};
+  if (mid == 1259 || mid == 1438) // excluded by the game
+    return 0;
+  int level = 0;
+  {
+    std::lock_guard<std::mutex> lock(song_map_mutex);
+    auto it = song_map.find(mid);
+    if (it == song_map.end() || type < 0 || type > 5)
+      return -1;
+    level = it->second.difnum[type + 1];
+  }
+  if (grade < 0 || grade > 10)
+    grade = 0;
+  if (clear < 0 || clear > 6)
+    clear = 0;
+  uint64_t q = (uint64_t)level * score * 2 / 1000;
+  uint64_t g = (uint32_t)(q * grade_coef[grade]) / 100;
+  return (long long)(g * clear_coef[clear] / 1000000);
+}
+
+// VF of one chart as the game shows it.
+static uint32_t chart_force(uint32_t key, const hooks::ChartRec &rec) {
+  uint32_t vf;
+  long long computed =
+      game_force((int)(key >> 3), (int)(key & 7), rec.score, rec.clear, rec.grade);
+  if (computed >= 0)
+    vf = rec.server_vf < (uint64_t)computed ? rec.server_vf : (uint32_t)computed;
+  else // unknown level: trust the server only if it looks like a VF
+    vf = rec.server_vf <= 600 ? rec.server_vf : 0;
+  return rec.played_vf > vf ? rec.played_vf : vf;
+}
+
+// Applies what the hooks saw (called from the updater thread).
+static void process_hook_events() {
+  bool name_d, vf_d, chart_d, result_d;
+  std::string name, folder;
+  std::vector<std::pair<uint32_t, hooks::ChartRec>> charts;
+  std::vector<uint32_t> vfs;
+  int mid, slot;
+  {
+    std::lock_guard<std::mutex> lock(hooks::mx);
+    name_d = hooks::name_dirty;
+    vf_d = hooks::vf_dirty;
+    chart_d = hooks::chart_dirty;
+    result_d = hooks::result_dirty;
+    hooks::name_dirty = hooks::vf_dirty = hooks::chart_dirty =
+        hooks::result_dirty = false;
+    name = hooks::player_name;
+    mid = hooks::chart_mid;
+    slot = hooks::chart_slot;
+    folder = hooks::chart_folder;
+    if (vf_d)
+      charts.assign(hooks::chart_vf.begin(), hooks::chart_vf.end());
+  }
+  if (!name_d && !vf_d && !chart_d && !result_d)
+    return;
+
+  std::lock_guard<std::recursive_mutex> state(state_mx);
+  if (name_d) {
+    hook_player_name = trim_str(sjis_to_utf8(name));
+    if (!hook_player_name.empty())
+      in_session = true; // profile loaded: a player is in (even w/o the log)
+  }
+  if (vf_d) {
+    for (const auto &c : charts)
+      vfs.push_back(chart_force(c.first, c.second));
+    // VolForce = sum of the 50 best per-chart values, shown as x.xxx
+    size_t top = vfs.size() < 50 ? vfs.size() : 50;
+    std::partial_sort(vfs.begin(), vfs.begin() + top, vfs.end(),
+                      std::greater<uint32_t>());
+    unsigned long long sum = 0;
+    for (size_t i = 0; i < top; i++)
+      sum += vfs[i];
+    if (sum > 0) {
+      char buf[32];
+      snprintf(buf, sizeof(buf), "%.3f", (double)sum / 1000.0);
+      hook_volforce_text = buf;
+    } else {
+      hook_volforce_text.clear();
+    }
+  }
+  // Megamix Battle preloads several charts at once: no single song to show.
+  if (chart_d && mid > 0 && current_scene != "MEGAMIXBATTLE_SCENE") {
+    chart_lock_mid = mid;
+    current_diff_slot = slot;
+    current_diff_label = diff_label(mid, slot);
+    current_song_id = std::to_string(mid);
+    current_song = song_title(mid);
+    current_jacket_path = chart_jacket(folder, mid, slot);
+    if (!in_session || current_scene == "DEMO_GAME") {
+      current_state = "Demo"; // attract mode demo play
+    } else if (current_state != "Playing") {
+      current_state = "Playing";
+      start_time = get_time_sec();
+    }
+  }
+  if (result_d && current_state == "Playing")
+    current_state = "Results";
+  update_presence();
+}
+
 static void update_dynamic_player_name() {
+  if (hooks::active)
+    return; // the hooks already give us the real profile name
   if (game_module_base == 0) {
     game_module_base = (uintptr_t)GetModuleHandleW(L"soundvoltex.dll");
     if (game_module_base == 0)
@@ -602,10 +1038,10 @@ static void update_dynamic_player_name() {
   }
 }
 
-// Fetch name + VolForce from the RyuNET Rich Presence endpoint.
-void update_presence();
+// Fetch name + VolForce from the RyuNET Rich Presence endpoint. Fallback only:
+// when the game hooks are active they already give both, for any server.
 static void poll_ryunet() {
-  if (g_config.card_id.empty())
+  if (hooks::active || g_config.card_id.empty())
     return;
   std::string url = g_config.server_url + RP_ENDPOINT + "?cid=" +
                     g_config.card_id;
@@ -634,14 +1070,18 @@ static void poll_ryunet() {
       changed = true;
     }
   }
-  if (changed)
+  if (changed) {
+    std::lock_guard<std::recursive_mutex> state(state_mx);
     update_presence();
+  }
 }
 
 void rpc_updater_thread() {
   while (true) {
     TargetRPC target;
     bool changed = false;
+
+    process_hook_events();
 
     {
       std::lock_guard<std::mutex> lock(rpc_mutex);
@@ -711,7 +1151,8 @@ void update_presence() {
   next.large_image = get_image_key(current_state);
   next.start_time = session_start_time;
 
-  if (current_state == "Playing" || current_state == "Results") {
+  if (current_state == "Playing" || current_state == "Results" ||
+      current_state == "Demo") {
     if (!current_jacket_path.empty() && !JACKET_BASE_URL.empty()) {
       next.large_image = JACKET_BASE_URL + "/" + current_jacket_path;
     } else if (JACKET_BASE_URL.empty()) {
@@ -736,6 +1177,17 @@ void update_presence() {
       display_name = api_player_name;
     vf_text = api_volforce_text;
   }
+  // Data read from the game's own traffic wins: it is what the game shows.
+  if (!hook_player_name.empty())
+    display_name = hook_player_name;
+  if (!hook_volforce_text.empty())
+    vf_text = hook_volforce_text;
+
+  // Song with the chart being played, e.g. "Title [EXH 17]"
+  std::string song_text = current_song;
+  if (current_diff_slot > 0 && !current_diff_label.empty() &&
+      current_song != "..." && current_song != "Browsing...")
+    song_text += " [" + current_diff_label + "]";
 
   // Name and VolForce together in the tooltip.
   std::string name_with_vf = display_name;
@@ -750,10 +1202,10 @@ void update_presence() {
     if (!active_event.empty())
       next.details = active_event;
 
-    next.state = "Playing: " + current_song;
+    next.state = "Playing: " + song_text;
     if (current_song == "Browsing..." || current_song == "...")
       next.state = "Loading...";
-    next.large_text = get_safe_string(current_song);
+    next.large_text = get_safe_string(song_text);
 
     if (play_mode == "Megamix Battle") {
       next.details = "Megamix Battle";
@@ -783,14 +1235,23 @@ void update_presence() {
     if (!active_event.empty())
       next.details = active_event;
 
-    next.state = "Result: " + current_song;
-    next.large_text = get_safe_string(current_song);
+    next.state = "Result: " + song_text;
+    next.large_text = get_safe_string(song_text);
 
     if (play_mode == "Megamix Battle") {
       next.details = "Megamix Battle";
       next.state = "Result";
       next.large_text = "Megamix Battle";
     }
+    next.small_image = "";
+    next.small_text = "";
+  } else if (current_state == "Demo") {
+    // Attract mode: the cabinet plays a song by itself, nobody is playing.
+    next.details = "Demo Play";
+    next.state = "Demo: " + song_text;
+    if (current_song == "Browsing..." || current_song == "...")
+      next.state = "Demo";
+    next.large_text = get_safe_string(song_text);
     next.small_image = "";
     next.small_text = "";
   } else if (current_state == "TotalResults") {
@@ -804,10 +1265,19 @@ void update_presence() {
     next.state = get_safe_string(sub_menu.empty() ? "In Menu" : sub_menu);
     next.details = get_safe_string(play_mode.empty() ? "SDVX" : play_mode);
     next.large_image = IMG_MENU;
-    next.large_text = name_with_vf;
+    // Nobody logged in yet (title loop, boot, login...): no player to show.
+    next.large_text = (hooks::active && hook_player_name.empty())
+                          ? "SOUND VOLTEX"
+                          : name_with_vf;
     next.small_image = "";
     next.small_text = "";
   }
+
+  // Discord rejects the whole activity when a text field is over 128 chars.
+  next.state = clip_text(next.state);
+  next.details = clip_text(next.details);
+  next.large_text = clip_text(next.large_text);
+  next.small_text = clip_text(next.small_text);
 
   {
     std::lock_guard<std::mutex> lock(rpc_mutex);
@@ -859,6 +1329,30 @@ void parse_xml_file(const std::string &xml_path) {
 
     SongData sd;
     sd.title = title;
+
+    // Level per chart: <difficulty><novice>...<difnum>130</difnum>...
+    static const char *diff_tags[7] = {"",         "novice",  "advanced",
+                                       "exhaust",  "infinite", "maximum",
+                                       "ultimate"};
+    size_t diff_pos = block.find("<difficulty>");
+    for (int s = 1; s <= 6 && diff_pos != std::string::npos; s++) {
+      size_t p = block.find(std::string("<") + diff_tags[s] + ">", diff_pos);
+      if (p == std::string::npos)
+        continue;
+      size_t close = block.find(std::string("</") + diff_tags[s] + ">", p);
+      size_t dn = block.find("<difnum", p);
+      if (dn == std::string::npos || (close != std::string::npos && dn > close))
+        continue;
+      size_t gt = block.find('>', dn);
+      if (gt != std::string::npos)
+        sd.difnum[s] = atoi(block.c_str() + gt + 1);
+    }
+    size_t iv = block.find("<inf_ver");
+    if (iv != std::string::npos) {
+      size_t gt = block.find('>', iv);
+      if (gt != std::string::npos)
+        sd.inf_ver = atoi(block.c_str() + gt + 1);
+    }
 
     {
       std::lock_guard<std::mutex> lock(song_map_mutex);
@@ -933,7 +1427,140 @@ void load_song_map_thread() {
   }
 }
 
+static void clear_chart() {
+  chart_lock_mid = -1;
+  current_diff_slot = 0;
+  current_diff_label.clear();
+}
+
+// The player left (card out / game over / back to the title loop).
+static void leave_player_session() {
+  in_session = false;
+  play_mode = "";
+  active_event = "";
+  current_song = "...";
+  current_song_id = "";
+  current_jacket_path = "";
+  clear_chart();
+  hook_player_name.clear();
+  hook_volforce_text.clear();
+  hooks::reset_player();
+  start_time = get_time_sec();
+}
+
+static bool starts_with(const std::string &s, const char *prefix) {
+  return s.compare(0, strlen(prefix), prefix) == 0;
+}
+
+// Maps the game's scene names (SDVX ∇, soundvoltex.dll) to presence states.
+static void handle_scene(const std::string &scene) {
+  if (scene.empty())
+    return;
+  current_scene = scene;
+  // Leaving an attract-mode demo: its song has nothing to do with the player.
+  if (current_state == "Demo" && scene != "DEMO_GAME") {
+    current_song = "...";
+    current_song_id = "";
+    current_jacket_path = "";
+    clear_chart();
+  }
+  std::string state = current_state, sub = sub_menu, old_mode = play_mode;
+
+  if (scene == "MUSICSELECT") {
+    in_session = true;
+    if (current_state != "Selecting") {
+      state = "Selecting";
+      clear_chart();
+      if (current_song == "..." && active_event != "Hexa Diver")
+        current_song = "Browsing...";
+    }
+  } else if (scene == "ALTERNATIVE_GAME_SCENE" ||
+             scene == "BATTLE_GAME_SCENE" ||
+             scene == "AUTOMATION_GAME_SCENE" || scene == "ARENA_GAME_SCENE") {
+    in_session = true;
+    if (current_state != "Playing") {
+      state = "Playing";
+      start_time = get_time_sec();
+    }
+  } else if (scene == "MEGAMIXBATTLE_SCENE" || scene == "MEGAMIX_GAME_SCENE" ||
+             starts_with(scene, "MEGAMIX_BATTLE")) {
+    in_session = true;
+    play_mode = "Megamix Battle";
+    state = "Playing";
+  } else if (scene == "RESULT_SCENE") {
+    state = "Results";
+  } else if (scene == "T_RESULT_SCENE") {
+    state = "TotalResults";
+    sub = "";
+  } else if (scene == "MYROOM_SCENE") {
+    in_session = true;
+    state = "Menu";
+    sub = "My Room";
+  } else if (scene == "ARENA_MATCHMAKE_SCENE") {
+    in_session = true;
+    if (play_mode.empty())
+      play_mode = "Arena Battle";
+    state = "Menu";
+    sub = "Matchmaking...";
+  } else if (scene == "CARD_ENTRY_MODE_SELECT_SCENE") {
+    in_session = true;
+    state = "Menu";
+    sub = "Choosing Mode";
+  } else if (scene == "NAME_ENTRY_SCENE" || scene == "CARD_ENTRY_REGIST_SCENE" ||
+             scene == "CARD_ENTRY_NEWEAPASS_SCENE") {
+    in_session = true;
+    state = "Menu";
+    sub = "Registering";
+  } else if (starts_with(scene, "CARD_ENTRY") &&
+             scene != "CARD_ENTRY_END_SCENE" &&
+             scene != "CARD_ENTRY_ERROREND_SCENE") {
+    in_session = true;
+    state = "Menu";
+    sub = "Logging In...";
+  } else if (scene == "DEMO_GAME") {
+    clear_chart();
+    state = "Demo";
+  } else if (scene == "DEMO_TUTORIAL" || scene == "TUTORIAL") {
+    state = "Menu";
+    sub = "Tutorial";
+  } else if (scene == "CARD_OUT_SCENE" || scene == "GAMEOVER") {
+    if (in_session)
+      leave_player_session();
+    state = "Menu";
+    sub = "Game Over";
+  } else if (scene == "TITLEDEMO_FLOW" || scene == "TITLE_SCENE" ||
+             scene == "WARNING_SCENE" || scene == "ATTRACT_DEMO_VIDEO_SCENE") {
+    if (in_session)
+      leave_player_session();
+    state = "Menu";
+    sub = "Title Screen";
+  } else if (scene == "APPMAINFLOW" || scene == "BOOT" ||
+             scene == "NETWORK_CONFIRM" || scene == "ONLINEUPDATE" ||
+             scene == "CONFIG_VERISON_CHECK") {
+    state = "Menu";
+    sub = "Starting Up...";
+  } else if (scene == "TESTMODE_FLOW" ||
+             scene.find("_TEST_MENU") != std::string::npos) {
+    state = "Menu";
+    sub = "Test Menu";
+  } else {
+    return; // transitions (CAUTION, NETWORK_ERROR_CHECK_SCENE, ...)
+  }
+
+  if (state != current_state || sub != sub_menu || play_mode != old_mode) {
+    current_state = state;
+    sub_menu = sub;
+    update_presence();
+  }
+}
+
+static void parse_line_impl(const std::string &line);
 static void parse_line(const std::string &line) {
+  std::lock_guard<std::recursive_mutex> state(state_mx);
+  parse_line_impl(line);
+}
+
+static void parse_line_impl(const std::string &line) {
   static const std::regex rx_song("music/(\\d+)_");
   static const std::regex rx_card("([0-9A-Fa-f]{16})");
 
@@ -1007,6 +1634,12 @@ static void parse_line(const std::string &line) {
       bool is_bg_load = line.find("_b.png") != std::string::npos;
       if (is_bg_load && current_state == "Playing")
         return;
+      // Once the hooks saw the chart file, they own song + jacket until the
+      // player is back in the song select.
+      if (chart_lock_mid > 0 &&
+          (current_state == "Playing" || current_state == "Results" ||
+           current_state == "Demo"))
+        return;
       if (is_bg_load || current_state == "Playing" ||
           active_event == "Hexa Diver") {
         current_song_id = sid_str;
@@ -1038,73 +1671,14 @@ static void parse_line(const std::string &line) {
     }
   }
 
-  if (line.find("in MUSICSELECT") != std::string::npos) {
-    if (active_event == "Hexa Diver" &&
-        line.find("ms_sel") != std::string::npos)
-      active_event = "";
-    if (current_state != "Selecting") {
-      current_state = "Selecting";
-      if (current_song == "..." && active_event != "Hexa Diver")
-        current_song = "Browsing...";
+  // 4. Screens: the game logs "I:Attach: in <SCENE>" when it switches scene.
+  static const std::string ATTACH = "Attach: in ";
+  size_t attach_pos = line.find(ATTACH);
+  if (attach_pos != std::string::npos)
+    handle_scene(trim_str(line.substr(attach_pos + ATTACH.size())));
 
-      update_presence();
-    }
-  }
-
-  if (line.find("in ALTERNATIVE_GAME_SCENE") != std::string::npos ||
-      line.find("in MEGAMIX_GAME_SCENE") != std::string::npos ||
-      line.find("in MEGAMIX_BATTLE") != std::string::npos ||
-      line.find("in BATTLE_GAME_SCENE") != std::string::npos ||
-      line.find("in AUTOMATION_GAME_SCENE") != std::string::npos ||
-      line.find("in ARENA_GAME_SCENE") != std::string::npos ||
-      line.find("game_bg/") != std::string::npos) {
-    if (current_state != "Playing") {
-      current_state = "Playing";
-      start_time = get_time_sec();
-      update_presence();
-    }
-  }
-
-  if (line.find("in RESULT_SCENE") != std::string::npos) {
-    if (current_state != "Results") {
-      current_state = "Results";
-      update_presence();
-    }
-  }
-
-  if (line.find("in T_RESULT_SCENE") != std::string::npos) {
-    if (current_state != "TotalResults") {
-      current_state = "TotalResults";
-      sub_menu = "";
-      update_presence();
-    }
-  }
-
-  if (line.find("in MYROOM_SCENE") != std::string::npos ||
-      line.find("MY_ROOM") != std::string::npos) {
-    if (current_state != "MyRoom") {
-      current_state = "MyRoom";
-      sub_menu = "My Room";
-      update_presence();
-    }
-  }
-
-  if (line.find("in GAMEOVER") != std::string::npos ||
-      line.find("in CARD_OUT_SCENE") != std::string::npos ||
-      line.find("in TITLEDEMO") != std::string::npos) {
-    if (current_state != "Menu") {
-      current_state = "Menu";
-      play_mode = "";
-      active_event = "";
-      sub_menu = "";
-      current_song_id = "";
-      current_jacket_path = "";
-      start_time = get_time_sec();
-      update_presence();
-    }
-  }
-
-  if (current_state == "Menu" && line.find("in ") != std::string::npos) {
+  if (in_session && current_state == "Menu" &&
+      line.find("in ") != std::string::npos) {
     if (line.find("GENERATOR") != std::string::npos) {
       sub_menu = "Card Generator";
       update_presence();
@@ -1132,14 +1706,18 @@ void log_reader_thread() {
   // Connect to Discord
   rpc.Connect();
 
+  std::thread(hooks::install).detach();
   std::thread(load_song_map_thread).detach();
   std::thread(rpc_updater_thread).detach();
 
   poll_ryunet();
 
-  start_time = get_time_sec();
-  session_start_time = start_time;
-  update_presence();
+  {
+    std::lock_guard<std::recursive_mutex> state(state_mx);
+    start_time = get_time_sec();
+    session_start_time = start_time;
+    update_presence();
+  }
 
   std::string line_buffer;
 
